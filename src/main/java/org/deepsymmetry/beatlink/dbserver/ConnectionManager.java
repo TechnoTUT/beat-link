@@ -289,6 +289,52 @@ public class ConnectionManager extends LifecycleParticipant {
     private final Map<InetAddress,Thread> activeQueryThreads = new ConcurrentHashMap<>();
 
     /**
+     * The port number reported by a device whose database server is not available yet.
+     */
+    private static final int NOT_READY_PORT = 65535;
+
+    /**
+     * The longest we will wait, in milliseconds, between attempts to learn the port of a database server.
+     */
+    private static final long MAX_QUERY_DELAY = 10000;
+
+    /**
+     * Determine whether another attempt should be made to learn the port of a database server. Devices which do not
+     * have one (such as mixers) simply refuse the connection, so we give up on them quickly. But rekordbox refuses
+     * connections until its user activates LINK, and a device which reports {@link #NOT_READY_PORT} has told us that
+     * it does offer a database server, so we ask those for as long as they are on the network.
+     *
+     * @param tries how many attempts have already been made
+     * @param notReady whether the device has reported that its database server is not available yet
+     * @param deviceName the name reported by the device
+     *
+     * @return {@code true} if we should try again
+     */
+    private static boolean shouldKeepQuerying(int tries, boolean notReady, String deviceName) {
+        return tries < 4 || notReady || deviceName.equals("rekordbox");
+    }
+
+    /**
+     * Check whether there is still a device at the address of the one that led to a database server port query.
+     * Any of the players in a compound device like the XDJ-AZ will do, since they share a single dbserver instance.
+     *
+     * @param announcement the device announcement with which we detected the device
+     *
+     * @return {@code true} if a device is still present there
+     */
+    private static boolean isStillPresent(DeviceAnnouncement announcement) {
+        if (!DeviceFinder.getInstance().isRunning()) {
+            return false;
+        }
+        for (DeviceAnnouncement device : DeviceFinder.getInstance().getCurrentDevices()) {
+            if (device.getAddress().equals(announcement.getAddress())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * Query a player to determine the port on which its database server is running.
      *
      * @param announcement the device announcement with which we detected a new player on the network.
@@ -297,13 +343,19 @@ public class ConnectionManager extends LifecycleParticipant {
         try {
             logger.debug("Trying to determine database server port for device {} at IP address {}", announcement.getDeviceNumber(),
                     announcement.getAddress().getHostAddress());
-            for (int tries = 0; tries < 4; ++tries) {
+            boolean notReady = false;  // Set once the device reports that its database server is not available yet.
+            for (int tries = 0; shouldKeepQuerying(tries, notReady, announcement.getDeviceName()); ++tries) {
 
                 if (tries > 0) {
                     try {
-                        Thread.sleep(1000 * tries);  // Give the player more time to be ready, it may be booting.
+                        // Give the player more time to be ready, it may be booting, or the user may not have activated LINK.
+                        Thread.sleep(Math.min(MAX_QUERY_DELAY, 1000L * tries));
                     } catch (InterruptedException e) {
                         logger.info("Interrupted while trying to retry dbserver port query, must be shutting down.");
+                        return;
+                    }
+                    if (!isRunning() || !isStillPresent(announcement)) {
+                        logger.debug("Giving up on dbserver port query, device {} is gone.", announcement.getDeviceNumber());
                         return;
                     }
                 }
@@ -320,19 +372,27 @@ public class ConnectionManager extends LifecycleParticipant {
                     byte[] response = readResponseWithExpectedSize(is);
                     if (response.length == 2) {
                         final int portReturned = (int)Util.bytesToNumber(response, 0, 2);
-                        if (logger.isInfoEnabled()) {
-                            final String suffix = (portReturned == 65535? ", not yet ready?" : ".");
-                            logger.info("Device {} at address {} reported dbserver port of {}{}", announcement.getDeviceNumber(),
-                                    announcement.getAddress().getHostAddress(), portReturned, suffix);
+                        if (portReturned == NOT_READY_PORT) {
+                            // Not a usable port, so remember nothing, and ask again later.
+                            if (!notReady) {
+                                logger.info("Device {} at address {} reported dbserver port of {}, not ready yet, will keep asking.",
+                                        announcement.getDeviceNumber(), announcement.getAddress().getHostAddress(), portReturned);
+                            }
+                            notReady = true;
+                            continue;
                         }
-                        if (isRunning()) {  // Bail if we were shut down before we received a response.
+                        logger.info("Device {} at address {} reported dbserver port of {}.", announcement.getDeviceNumber(),
+                                announcement.getAddress().getHostAddress(), portReturned);
+                        if (isRunning() && isStillPresent(announcement)) {  // Bail if we were shut down or it left before we received a response.
                             dbServerPorts.put(announcement.getAddress(), portReturned);
                         }
                         return;  // Success!
                     }
                 } catch (java.net.ConnectException ce) {
-                    logger.info("Device {} at address {} doesn't answer rekordbox port queries, connection refused, not yet ready?", announcement.getDeviceNumber(),
-                            announcement.getAddress().getHostAddress());
+                    if (tries == 0) {
+                        logger.info("Device {} at address {} doesn't answer rekordbox port queries, connection refused, not yet ready?", announcement.getDeviceNumber(),
+                                announcement.getAddress().getHostAddress());
+                    }
                 } catch (Throwable t) {
                     logger.warn("Problem requesting database server port number", t);
                 } finally {
