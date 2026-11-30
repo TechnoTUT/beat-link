@@ -364,7 +364,7 @@ public class DeviceFinder extends LifecycleParticipant {
                                             if (VirtualCdj.getInstance().isRunning() &&
                                                     announcement.getDeviceNumber() == VirtualCdj.getInstance().getDeviceNumber()) {
                                                 // Someone is using the same device number as we are! Try to defend it.
-                                                VirtualCdj.getInstance().defendDeviceNumber(announcement.getAddress());
+                                                VirtualCdj.getInstance().defendDeviceNumberFromAnnouncement(announcement.getAddress());
                                             }
                                         }
                                     }

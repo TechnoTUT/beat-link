@@ -743,6 +743,33 @@ public class VirtualCdj extends LifecycleParticipant {
     }
 
     /**
+     * The minimum time, in nanoseconds, between defense packets we send to the same address in response to its
+     * ordinary device announcements.
+     */
+    private static final long ANNOUNCEMENT_DEFENSE_INTERVAL = TimeUnit.SECONDS.toNanos(30);
+
+    /**
+     * Keeps track of when we last responded to a conflicting device announcement from an address.
+     */
+    private final Map<InetAddress, Long> lastAnnouncementDefense = new ConcurrentHashMap<>();
+
+    /**
+     * React to a device that is announcing itself with the same number that we are using. Announcements repeat every
+     * second and a half, and the XDJ-AZ keeps sending them with the number it assigned to us no matter how we respond,
+     * so we limit how often we defend our number against them. Attempts to claim it are always answered at once.
+     *
+     * @param invaderAddress the address from which the conflicting announcement was received
+     */
+    void defendDeviceNumberFromAnnouncement(InetAddress invaderAddress) {
+        final long now = System.nanoTime();
+        final Long last = lastAnnouncementDefense.get(invaderAddress);
+        if (last == null || now - last >= ANNOUNCEMENT_DEFENSE_INTERVAL) {
+            lastAnnouncementDefense.put(invaderAddress, now);
+            defendDeviceNumber(invaderAddress);
+        }
+    }
+
+    /**
      * Tell a device that is trying to use the same number that we have ownership of it.
      *
      * @param invaderAddress the address from which a rogue device claim or announcement was received for the same
